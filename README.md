@@ -80,7 +80,7 @@ with closing(snowflake.connector.connect(
 
 `execute_sql(sql)` exécute le SQL brut de l’appelant **tel quel** ; l’appelant y gère aussi
 la citation. `execute_sql_with_metadata()` retourne `ExecutionResult` avec le curseur natif,
-`statement_id=cursor.sfqid` (UUID4 si absent), `metadata={"dialect": "snowflake"}`.
+`statement_id=cursor.sfqid` (`None` si absent, aucun identifiant local fabriqué), `metadata={"dialect": "snowflake"}`.
 Aucune conversion en DataFrame : utiliser `fetchall()` ou `fetch_pandas_all()` avec les
 extras du driver nécessaires. L’appelant ferme les curseurs de résultat ; les curseurs
 internes au catalogue et à la publication sont fermés par le connecteur.
@@ -88,13 +88,17 @@ internes au catalogue et à la publication sont fermés par le connecteur.
 ## Publication et limites
 
 - Vue : `CREATE OR REPLACE VIEW ... AS ...`. Overwrite : `CREATE OR REPLACE TABLE ... AS ...`.
-  Les DDL Snowflake auto-commitent, y compris une transaction déjà active ; ils ne sont
-  pas annulables par le rollback du connecteur. Aucune garantie d’atomicité supplémentaire
+  Avant toute lecture du catalogue ou écriture, les trois chemins vérifient
+  `CURRENT_TRANSACTION()` et refusent une transaction ouverte : commiter ou annuler
+  d’abord. Les DDL Snowflake auto-commitent et ne sont pas annulables par le rollback
+  du connecteur. Aucune garantie d’atomicité supplémentaire
   au-delà du statement. Contraintes, droits et autres propriétés ne sont pas préservés par
   ce connecteur : ne pas utiliser overwrite comme mécanisme de migration.
 - Toute publication exige exactement un SELECT (CTE admise, délimiteur final accepté),
   validé par sqlglot avant émission ; plusieurs statements, DML, SELECT INTO et unions
-  à la racine sont refusés. Le SELECT est régénéré avec identifiants cités et casse exacte.
+  à la racine sont refusés. La régénération préserve la citation de chaque identifiant :
+  un nom non cité reste non cité, un nom cité reste cité. Le SQL de `compile()` est
+  déjà entièrement cité par le cœur ; les 20 cas figés restent identiques à l’octet.
 - Append exige une table de base existante. Les noms du SELECT, obtenus par
   `cursor.describe(select)` **sans exécuter le SELECT**, doivent être exactement ceux de
   la table, sans doublons, manquants ni colonnes en trop. L’insertion nomme les colonnes
@@ -104,9 +108,11 @@ internes au catalogue et à la publication sont fermés par le connecteur.
   n’est pas vérifiée sur un compte. Les conversions et refus de types restent ceux du
   serveur ; sélectionner les casts voulus explicitement. Ce n’est pas une preuve
   d’égalité des schémas de types.
-- Append vérifie `CURRENT_TRANSACTION()` et refuse une transaction déjà ouverte par
-  l’appelant. Sinon : `BEGIN`, `INSERT`, `COMMIT`, avec `ROLLBACK` sur erreur d’insertion
-  ou de commit ; une erreur de rollback ne masque pas l’exception d’origine. Ce choix
+- Après la garde et le préflight, append émet `BEGIN`, `INSERT`, `COMMIT`, avec une
+  tentative de `ROLLBACK` sur erreur de begin, d’insertion ou de commit ; une erreur
+  de rollback ne masque pas l’exception d’origine. **Si `COMMIT` échoue (réseau),
+  l’issue est inconnue** : le connecteur tente un rollback et relève l’erreur d’origine.
+  Relancer peut dupliquer les lignes ; l’appelant doit vérifier l’issue avant de relancer. Ce choix
   évite de commiter la transaction de l’appelant et diffère de DuckDB, qui peut la rejoindre.
   Utiliser une connexion dédiée avec autocommit activé. Les contrôles de métadonnées
   n’isolent pas des changements concurrents de schéma.

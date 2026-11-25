@@ -30,10 +30,12 @@ class Connection:
     def close(self):
         self.closed = True
 
-    def assert_done(self, expected):
+    def assert_done(self, expected, *, returned=()):
         assert self.calls == expected
         assert not self.replies, self.replies
         assert not self.closed
+        assert all(cursor in self.cursors for cursor in returned)
+        assert all(cursor.closed or cursor in returned for cursor in self.cursors)
 
 
 class Cursor:

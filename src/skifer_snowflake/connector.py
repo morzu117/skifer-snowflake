@@ -1,7 +1,6 @@
 """An injected DB-API connection implementing Skifer's narrow SQL contracts."""
 
 from contextlib import closing, suppress
-from uuid import uuid4
 
 import sqlglot
 from skifer.core.capability_matrix import capability
@@ -42,10 +41,16 @@ def _select(sql):
         if any(statements[0].find_all(exp.Into, exp.DDL, exp.DML)):
             raise ValueError("Provide exactly one read-only SELECT statement")
         return statements[0].sql(
-            dialect="snowflake", identify=True, comments=False, unsupported_level=ErrorLevel.RAISE,
+            dialect="snowflake", identify=False, comments=False, unsupported_level=ErrorLevel.RAISE,
         )
     except SqlglotError as exc:
         raise ValueError("Provide exactly one valid SELECT statement") from exc
+
+
+def _refuse_open_transaction(cursor):
+    cursor.execute("SELECT CURRENT_TRANSACTION()")
+    if cursor.fetchone()[0] is not None:
+        raise ValueError("Active caller transaction: commit or roll back before writing")
 
 
 class SnowflakeConnector:
@@ -53,7 +58,7 @@ class SnowflakeConnector:
 
     Results are native cursors owned by the caller. Internal cursors are closed.
     Use default pyformat parameters, exact-case identifiers and one connection per
-    thread. Append requires no active caller transaction; DDL auto-commits.
+    thread. Every write requires no active caller transaction; DDL auto-commits.
     """
 
     capabilities = ConnectorCapabilities("snowflake", {"overwrite", "append"})
@@ -73,8 +78,8 @@ class SnowflakeConnector:
         cursor = self.connection.cursor()
         try:
             cursor.execute(sql)
-        except BaseException:
-            with suppress(BaseException):
+        except Exception:
+            with suppress(Exception):
                 cursor.close()
             raise
         return cursor
@@ -83,7 +88,7 @@ class SnowflakeConnector:
         cursor = self.execute_sql(sql)
         return ExecutionResult(
             dataframe=cursor,
-            statement_id=getattr(cursor, "sfqid", None) or str(uuid4()),
+            statement_id=getattr(cursor, "sfqid", None),
             metadata={"dialect": "snowflake"},
         )
 
@@ -122,24 +127,30 @@ class SnowflakeConnector:
     def create_or_replace_view(self, fqn: str, select_sql: str) -> None:
         select = _select(select_sql)
         target = _quote_fqn(self.resolve_fqn(fqn))
-        with closing(self.execute_sql(f"CREATE OR REPLACE VIEW {target} AS {select}")):
-            pass
+        with closing(self.connection.cursor()) as cursor:
+            _refuse_open_transaction(cursor)
+            cursor.execute(f"CREATE OR REPLACE VIEW {target} AS {select}")
 
     def write_table(self, fqn: str, select_sql: str, mode: WriteMode) -> None:
         if mode not in self.capabilities.writes:
             raise ValueError(f"Unsupported write mode {mode!r}; expected {self.capabilities.writes}")
         select = _select(select_sql)
         target = _quote_fqn(self.resolve_fqn(fqn))
-        if mode == "overwrite":
-            with closing(self.execute_sql(f"CREATE OR REPLACE TABLE {target} AS {select}")):
-                pass
-            return
         with closing(self.connection.cursor()) as cursor:
+            _refuse_open_transaction(cursor)
+            if mode == "overwrite":
+                cursor.execute(f"CREATE OR REPLACE TABLE {target} AS {select}")
+                return
             table = self._catalog(cursor, fqn, "TABLES", '"TABLE_TYPE"')
             if not table:
-                raise ValueError(f"Cannot append: table {fqn!r} does not exist; create it first")
+                raise ValueError(
+                    f"Cannot append: table {fqn!r} is absent or invisible to the current role"
+                )
             if table[0][0] != "BASE TABLE":
-                raise ValueError(f"Cannot append to {fqn!r}: use a base table, not a view")
+                raise ValueError(
+                    f"Cannot append to {fqn!r}: TABLE_TYPE is {table[0][0]!r}; "
+                    "expected BASE TABLE"
+                )
             names = [column.name for column in cursor.describe(select)]
             duplicates = sorted({name for name in names if names.count(name) > 1})
             if duplicates:
@@ -155,15 +166,12 @@ class SnowflakeConnector:
             # Compare names only; this limitation is explicit in the README.
             ordered = ", ".join(_quote(column.name) for column in columns)
             statement = f"INSERT INTO {target} ({ordered}) SELECT {ordered} FROM ({select})"
-            cursor.execute("SELECT CURRENT_TRANSACTION()")
-            if cursor.fetchone()[0] is not None:
-                raise ValueError("Append requires no active caller transaction")
-            cursor.execute("BEGIN")
             try:
+                cursor.execute("BEGIN")
                 cursor.execute(statement)
                 cursor.execute("COMMIT")
-            except BaseException:
-                with suppress(BaseException):
+            except Exception:
+                with suppress(Exception):
                     cursor.execute("ROLLBACK")
                 raise
 

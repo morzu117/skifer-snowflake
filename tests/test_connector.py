@@ -1,5 +1,6 @@
+import json
 import re
-from uuid import UUID
+from pathlib import Path
 
 import pytest
 from skifer.core.capability_matrix import capability
@@ -14,6 +15,7 @@ from skifer.core.schema_loader import parse_schema
 from skifer.core.sql_compiler import SqlCompilationError
 
 from skifer_snowflake import SnowflakeConnector
+from skifer_snowflake.connector import _select
 from tests.fakes import Connection, Reply
 
 PARAMS = ("Db", "Sales", "Orders")
@@ -44,12 +46,13 @@ def connector(connection):
 def preflight(select=SELECT, names=("b", "a"), columns=None):
     if columns is None:
         columns = [("a", "NUMBER", "NO"), ("b", "NUMBER", "YES")]
-    return [reply(TABLE, rows=[("BASE TABLE",)]),
+    return [reply(ACTIVE, rows=[(None,)]), reply(TABLE, rows=[("BASE TABLE",)]),
             reply(select, method="describe", names=names), reply(COLUMNS, rows=columns)]
 
 
 def preflight_calls(select=SELECT):
-    return [execute(TABLE, PARAMS), ("describe", select, None), execute(COLUMNS, PARAMS)]
+    return [execute(ACTIVE), execute(TABLE, PARAMS),
+            ("describe", select, None), execute(COLUMNS, PARAMS)]
 
 
 def test_contracts_metadata_and_native_cursor():
@@ -69,10 +72,11 @@ def test_contracts_metadata_and_native_cursor():
     connection.assert_done([execute("SELECT 42")])
 
 
-def test_missing_sfqid_falls_back_to_uuid():
+def test_missing_sfqid_stays_none():
     connection = Connection(reply("SELECT 1", sfqid=None))
     result = connector(connection).execute_sql_with_metadata("SELECT 1")
-    assert UUID(result.statement_id).version == 4
+    assert result.statement_id is None
+    result.dataframe.close()
     connection.assert_done([execute("SELECT 1")])
 
 
@@ -132,30 +136,32 @@ def test_catalog_exact_case_columns_and_missing():
 def test_quotes_are_escaped_and_values_bound():
     sql = EXISTS.replace('"Db"', '"D""b"')
     ddl = 'CREATE OR REPLACE TABLE "D""b"."S""s"."O""r" AS SELECT 1 AS "I""d"'
-    connection = Connection(reply(sql, rows=[('O"r',)]), reply(ddl))
+    connection = Connection(reply(sql, rows=[('O"r',)]),
+                            reply(ACTIVE, rows=[(None,)]), reply(ddl))
     c = SnowflakeConnector(connection, database='D"b', schema='S"s')
     assert c.table_exists('O"r')
     c.write_table('O"r', 'SELECT 1 AS "I""d"', "overwrite")
-    connection.assert_done([execute(sql, ('D"b', 'S"s', 'O"r')), execute(ddl)])
+    connection.assert_done([execute(sql, ('D"b', 'S"s', 'O"r')),
+                            execute(ACTIVE), execute(ddl)])
 
 
 @pytest.mark.parametrize("kind", ["TABLE", "VIEW"])
-def test_overwrite_and_view_are_single_ddl(kind):
+def test_overwrite_and_view_guard_before_single_ddl(kind):
     ddl = f'CREATE OR REPLACE {kind} "Db"."Sales"."Orders" AS SELECT 1 AS "Id"'
-    connection = Connection(reply(ddl))
+    connection = Connection(reply(ACTIVE, rows=[(None,)]), reply(ddl))
     c = connector(connection)
     if kind == "TABLE":
         c.write_table("Orders", 'SELECT 1 AS "Id"; -- end', "overwrite")
     else:
         c.create_or_replace_view("Orders", 'SELECT 1 AS "Id"; -- end')
-    connection.assert_done([execute(ddl)])
+    connection.assert_done([execute(ACTIVE), execute(ddl)])
 
 
 def test_append_orders_by_exact_name_and_owns_transaction():
-    connection = Connection(*preflight(), reply(ACTIVE, rows=[(None,)]),
+    connection = Connection(*preflight(),
                             reply("BEGIN"), reply(INSERT), reply("COMMIT"))
     connector(connection).write_table("Orders", SELECT, "append")
-    connection.assert_done(preflight_calls() + [execute(ACTIVE), execute("BEGIN"),
+    connection.assert_done(preflight_calls() + [execute("BEGIN"),
                                                execute(INSERT), execute("COMMIT")])
     assert all(cursor.closed for cursor in connection.cursors)
 
@@ -173,34 +179,45 @@ def test_append_schema_mismatch(names, missing, extra):
 
 
 def test_append_duplicate_columns():
-    connection = Connection(*preflight(names=("a", "a"))[:2])
+    connection = Connection(*preflight(names=("a", "a"))[:3])
     with pytest.raises(ValueError, match="Duplicate SELECT columns"):
         connector(connection).write_table("Orders", SELECT, "append")
-    connection.assert_done(preflight_calls()[:2])
+    connection.assert_done(preflight_calls()[:3])
 
 
-@pytest.mark.parametrize("rows,message", [([], "does not exist"), ([("VIEW",)], "base table")])
+@pytest.mark.parametrize("rows,message", [
+    ([], "absent or invisible to the current role"),
+    ([("VIEW",)], "TABLE_TYPE is 'VIEW'"),
+    ([("EXTERNAL TABLE",)], "TABLE_TYPE is 'EXTERNAL TABLE'"),
+])
 def test_append_missing_or_view(rows, message):
-    connection = Connection(reply(TABLE, rows=rows))
+    connection = Connection(reply(ACTIVE, rows=[(None,)]), reply(TABLE, rows=rows))
     with pytest.raises(ValueError, match=message):
         connector(connection).write_table("Orders", SELECT, "append")
-    connection.assert_done([execute(TABLE, PARAMS)])
+    connection.assert_done([execute(ACTIVE), execute(TABLE, PARAMS)])
 
 
-def test_append_refuses_active_transaction_without_committing_caller():
-    connection = Connection(*preflight(), reply(ACTIVE, rows=[(123,)]))
-    with pytest.raises(ValueError, match="active caller transaction"):
-        connector(connection).write_table("Orders", SELECT, "append")
-    connection.assert_done(preflight_calls() + [execute(ACTIVE)])
+@pytest.mark.parametrize("mode", ["append", "overwrite", "view"])
+def test_every_write_refuses_active_transaction_before_preflight(mode):
+    connection = Connection(reply(ACTIVE, rows=[(123,)]))
+    c = connector(connection)
+    with pytest.raises(ValueError, match="commit or roll back before writing"):
+        if mode == "view":
+            c.create_or_replace_view("Orders", SELECT)
+        else:
+            c.write_table("Orders", SELECT, mode)
+    connection.assert_done([execute(ACTIVE)])
 
 
-@pytest.mark.parametrize("fail_on", ["insert", "commit"])
+@pytest.mark.parametrize("fail_on", ["begin", "insert", "commit"])
 @pytest.mark.parametrize("rollback_fails", [False, True])
 def test_append_rollback_preserves_original_exception(fail_on, rollback_fails):
     original = RuntimeError("original failure")
-    replies = preflight() + [reply(ACTIVE, rows=[(None,)]), reply("BEGIN"),
-                             reply(INSERT, error=original if fail_on == "insert" else None)]
-    calls = preflight_calls() + [execute(ACTIVE), execute("BEGIN"), execute(INSERT)]
+    replies = preflight() + [reply("BEGIN", error=original if fail_on == "begin" else None)]
+    calls = preflight_calls() + [execute("BEGIN")]
+    if fail_on != "begin":
+        replies.append(reply(INSERT, error=original if fail_on == "insert" else None))
+        calls.append(execute(INSERT))
     if fail_on == "commit":
         replies.append(reply("COMMIT", error=original))
         calls.append(execute("COMMIT"))
@@ -248,7 +265,8 @@ def test_compile_execute_publish_and_report():
     sql = ('WITH "Ord" AS (SELECT * FROM "Db"."Sales"."Orders") '
            'SELECT UPPER("country") AS "Country" FROM "Ord"')
     ddl = 'CREATE OR REPLACE TABLE "Db"."Sales"."Result" AS ' + sql
-    connection = Connection(reply(sql, rows=[("FR",)]), reply(ddl))
+    connection = Connection(reply(sql, rows=[("FR",)]),
+                            reply(ACTIVE, rows=[(None,)]), reply(ddl))
     c = connector(connection)
     parsed = parse_to_ir(parse_schema('''
         tables: [{name: Orders, alias: Ord}]
@@ -257,11 +275,13 @@ def test_compile_execute_publish_and_report():
     assert c.compile(parsed) == sql
     assert c.report(parsed) == {"op:upper": capability("snowflake", "op:upper")}
     assert c.capability("op:upper") is capability("snowflake", "op:upper")
-    assert c.execute_schema(parsed).dataframe.fetchall() == [("FR",)]
+    result = c.execute_schema(parsed)
+    assert result.dataframe.fetchall() == [("FR",)]
+    result.dataframe.close()
     c.publish_schema(parsed, "Result", "overwrite")
     with pytest.raises(KeyError):
         c.capability("op:unknown")
-    connection.assert_done([execute(sql), execute(ddl)])
+    connection.assert_done([execute(sql), execute(ACTIVE), execute(ddl)])
 
 
 @pytest.mark.parametrize("body,key", [
@@ -285,3 +305,71 @@ def test_core_refusals_raise_before_any_emission(body, key):
     with pytest.raises(SqlCompilationError, match=key):
         c.publish_schema(parsed, "Result", "overwrite")
     connection.assert_done([])
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT country FROM orders",
+    'SELECT country, "Country" AS "Exact", amount AS total FROM "Db".Sales."Orders"',
+])
+def test_select_preserves_authored_quotation(sql):
+    assert _select(sql) == sql
+
+
+GOLDEN = json.loads((Path(__file__).parent / "fixtures/snowflake_sql.json").read_text())
+
+
+@pytest.mark.parametrize("case", [c for c in GOLDEN["cases"] if "sql" in c], ids=lambda c: c["id"])
+def test_select_keeps_compiled_golden_sql_byte_for_byte(case):
+    assert _select(case["sql"]) == case["sql"]
+
+
+@pytest.mark.parametrize("name,quoted", [
+    ("My Table", '"Db"."Sales"."My Table"'),
+    ('odd"name', '"Db"."Sales"."odd""name"'),
+    ("orders; DROP TABLE x", '"Db"."Sales"."orders; DROP TABLE x"'),
+    ("orders -- x", '"Db"."Sales"."orders -- x"'),
+])
+def test_compile_quotes_literal_table_names(name, quoted):
+    connection = Connection()
+    parsed = parse_to_ir(parse_schema(json.dumps(
+        {"tables": [{"name": name, "alias": "src"}], "select_final": [["id", "id"]]}
+    )))
+    assert connector(connection).compile(parsed) == (
+        f'WITH "src" AS (SELECT * FROM {quoted}) SELECT "id" AS "id" FROM "src"'
+    )
+    connection.assert_done([])
+
+
+@pytest.mark.parametrize("api", ["execute_sql", "execute_sql_with_metadata", "execute_schema"])
+def test_successful_execution_transfers_cursor_ownership(api):
+    connection = Connection(reply("SELECT 1"))
+    c = connector(connection)
+    if api == "execute_schema":
+        parsed = parse_to_ir(parse_schema('tables: [{name: Orders, alias: ord}]'))
+        sql = c.compile(parsed)
+        connection.replies = [reply(sql)]
+        cursor = c.execute_schema(parsed).dataframe
+    else:
+        sql = "SELECT 1"
+        result = getattr(c, api)(sql)
+        cursor = result if api == "execute_sql" else result.dataframe
+    assert not cursor.closed
+    connection.assert_done([execute(sql)], returned=(cursor,))
+    cursor.close()
+    connection.assert_done([execute(sql)])
+
+
+@pytest.mark.parametrize("mode", ["overwrite", "view"])
+def test_ddl_failure_closes_internal_cursor(mode):
+    kind = "TABLE" if mode == "overwrite" else "VIEW"
+    ddl = f'CREATE OR REPLACE {kind} "Db"."Sales"."Orders" AS {SELECT}'
+    original = RuntimeError("DDL failure")
+    connection = Connection(reply(ACTIVE, rows=[(None,)]), reply(ddl, error=original))
+    c = connector(connection)
+    with pytest.raises(RuntimeError) as error:
+        if mode == "view":
+            c.create_or_replace_view("Orders", SELECT)
+        else:
+            c.write_table("Orders", SELECT, mode)
+    assert error.value is original
+    connection.assert_done([execute(ACTIVE), execute(ddl)])

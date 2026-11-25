@@ -5,6 +5,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Plan 46.6 review: preserve caller SELECT identifier quotation; guard every publication
+  against an open caller transaction before catalog preflight. Roll back on BEGIN,
+  INSERT or COMMIT errors without masking the original exception; document uncertain
+  commit outcomes. Keep missing query IDs as None, report actual table types and role
+  visibility, and enforce cursor closure in protocol tests. Pin all 20 compiled SQL
+  round trips and literal table-name escaping. No real-account execution.
+
 ### Added
 - Plan 46.6: thin semantic runtime adapter with exact quoted SQL tests, 23 frozen SQL
   cases (20 compiled, 3 refused), AST quotation checks and an optional real-account

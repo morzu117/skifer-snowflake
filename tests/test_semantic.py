@@ -49,6 +49,7 @@ def test_semantic_end_to_end_native_cursor_and_exact_sql(models_dir, catalog, pr
     assert result.evidence.sql_hash == hash_sql(sql)
     identifiers = list(sqlglot.parse_one(sql, read="snowflake").find_all(exp.Identifier))
     assert identifiers and all(i.args.get("quoted") for i in identifiers)
+    result.dataframe.close()
     connection.assert_done([execute(sql)])
 
 
