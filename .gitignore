@@ -101,3 +101,6 @@ _SUCCESS
 /site/
 .skifer_observability.db
 claude_max_justification.txt
+
+# Reviewed SQL snapshots are source fixtures, not generated runtime data.
+!tests/fixtures/snowflake_sql.json

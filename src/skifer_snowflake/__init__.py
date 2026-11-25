@@ -3,9 +3,10 @@
 from importlib import import_module
 
 __version__ = "0.1.0.dev0"
-__all__ = ["SnowflakeConnector", "__version__"]
+__all__ = ["SnowflakeConnector", "__version__", "semantic_engine"]
 
 _EXPORTS = {
+    "semantic_engine": (".semantic", "semantic_engine"),
     "SnowflakeConnector": (".connector", "SnowflakeConnector"),
 }
 
