@@ -171,40 +171,76 @@ sans prouver qu’elle existe sur Snowflake.
 .venv/bin/python scripts/render_capabilities.py
 ```
 
-Le gel exige un cœur importé depuis le checkout indiqué, sans modifications de source
-non commitées. Relire le SQL après régénération ; aucun résultat Snowflake n’est figé.
+Le gel exige un cœur importé depuis le checkout indiqué et vérifie seulement les
+modifications des fichiers **suivis** sous `src/` par rapport à HEAD. Les fichiers
+non suivis ne sont pas détectés : ce contrôle ne garantit pas un checkout entièrement
+propre. Relire le SQL après régénération ; aucun résultat Snowflake n’est figé.
 
 ## Intégration optionnelle — jamais exécutée
 
-**Jamais exécuté contre un vrai compte.** Le test est collecté et sauté par défaut.
+**Jamais exécuté contre un vrai compte.** Les tests sont collectés et sautés par défaut.
 Pour un futur run, installer séparément `snowflake-connector-python>=3.0`, fournir les
-variables suivantes et disposer du droit de créer des tables temporaires dans le schéma :
+variables suivantes et disposer du droit de créer/supprimer un schéma dans la base,
+puis d’y créer tables, vues et séquences :
 
 - `SKIFER_SNOWFLAKE_INTEGRATION=1`
-- `SKIFER_SNOWFLAKE_ACCOUNT`, `SKIFER_SNOWFLAKE_USER`, `SKIFER_SNOWFLAKE_PASSWORD`
+- `SKIFER_SNOWFLAKE_ACCOUNT`, `SKIFER_SNOWFLAKE_USER`
 - `SKIFER_SNOWFLAKE_WAREHOUSE`, `SKIFER_SNOWFLAKE_DATABASE`, `SKIFER_SNOWFLAKE_SCHEMA`
+  (schéma initial de connexion, jamais modifié par les tests).
 - `SKIFER_SNOWFLAKE_REFERENCE` : chemin de `skifer-duckdb/tests/fixtures/parity_reference.json`
   correspondant au SHA-256 inscrit dans le golden.
+- Authentification : `SKIFER_SNOWFLAKE_PASSWORD`, ou `SNOWFLAKE_AUTHENTICATOR`, ou
+  `SNOWFLAKE_PRIVATE_KEY_FILE` ; au moins une de ces variables doit être renseignée.
+  Toute variable renseignée est transmise telle quelle au driver sous le nom respectif
+  `password`, `authenticator`, `private_key_file`, sans lecture ni conversion de clé.
+  Les deux dernières variables n’ont volontairement pas le préfixe `SKIFER_`.
+  Choisir une combinaison compatible avec le compte, par exemple `externalbrowser`
+  ou `SNOWFLAKE_JWT` avec un fichier de clé ; le driver décide de sa validité.
 - `SKIFER_SNOWFLAKE_ROLE` facultatif.
+
+Les paramètres `authenticator` et `private_key_file` sont documentés dans
+[l’API du connecteur officiel](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api)
+et le [guide de connexion](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-connect).
+Aucun de ces modes d’authentification n’a été essayé sur un compte ici.
 
 ```bash
 .venv/bin/pytest tests/test_integration.py -q
 ```
 
-Le test ouvre sa propre session, crée des tables temporaires aux noms UUID dans le schéma
-fourni et les libère à la fermeture ; aucune table existante n’est remplacée. Il rejoue les
-20 cas compilables et compare à `rows_dataframe` de Spark : noms exacts, lignes comme
-multi-ensemble, dates ISO, nombres quantifiés à `1e-9`, conformément à l’oracle du cœur.
-Il ne compare pas les types Spark aux types Snowflake. Une divergence échoue sans promotion
-automatique de la matrice. Un run réel demeure nécessaire pour le critère du plan.
+La session dédiée crée un schéma au nom UUID, sans `OR REPLACE`, puis le supprime
+avec `DROP SCHEMA ... CASCADE` dans un `finally`, après rollback de toute transaction
+restante. Tous les objets de test sont dans ce schéma jetable, jamais dans le schéma
+fourni à la connexion. Les tables temporaires de parité portent aussi des noms UUID.
+Le nettoyage est tenté après un échec ; il nécessite toujours une connexion disponible.
 
-Hypothèses **non vérifiées faute de compte** : acceptation/exécution des SQL compilés,
-parité de leurs résultats ; sensibilité exacte à la casse avec les paramètres de session
-indiqués ; accès et valeurs d’INFORMATION_SCHEMA avec `%s` ; noms/métadonnées retournés
-par `describe()` ; insertion par nom et conversions de types ; comportement réel de
-`CURRENT_TRANSACTION`, BEGIN/COMMIT/ROLLBACK et des DDL ; `sfqid`, fetch et durée de vie
-des curseurs ; création/libération des tables temporaires et conversions du jeu de données
-dans le test d’intégration. Aucune de ces hypothèses n’est présentée comme une parité exécutée.
+Les 20 cas compilables sont comparés à `rows_dataframe` de Spark : noms exacts,
+lignes comme multi-ensemble, dates ISO, nombres quantifiés à `1e-9`. Les deux côtés
+passent par la même normalisation et l’ordre déclaré par `columns` dans la référence
+(même si cet ordre n’est pas trié) ; zéro ligne attendue est un résultat valide.
+Les types Spark et Snowflake ne sont pas comparés. Une divergence échoue sans
+promotion automatique de la matrice. Un run réel demeure nécessaire pour le critère du plan.
+
+Hypothèses **non vérifiées faute de compte**, avec le test qui permettrait de les
+évaluer lors d’un futur run. Chaque docstring nomme l’hypothèse correspondante :
+
+| Hypothèse | Test dans `tests/test_integration.py` |
+| --- | --- |
+| Acceptation des SQL compilés, résultats Spark, conversions des données de référence (dont dates, split et arrondis) | [test_real_snowflake_against_spark_reference](tests/test_integration.py) — 20 cas |
+| Catalogue avec `%s`, noms à casse exacte, objet absent et nullabilité des colonnes | [test_catalog_exact_case_and_absent_object](tests/test_integration.py) |
+| Création et remplacement d’une vue interrogeable | [test_create_or_replace_view](tests/test_integration.py) |
+| Overwrite, append par nom réordonné, BEGIN/COMMIT et persistance après rollback | [test_overwrite_then_append_by_name](tests/test_integration.py) — autocommit activé et désactivé |
+| `TABLE_TYPE` d’une vue et refus d’append | [test_append_refuses_view](tests/test_integration.py) |
+| `CURRENT_TRANSACTION()` et refus des trois publications sans commit implicite du travail appelant | [test_writes_refuse_caller_transaction](tests/test_integration.py) — vue, overwrite, append |
+| Erreur de conversion à l’exécution, rollback d’append et cible intacte | [test_append_failure_rolls_back](tests/test_integration.py) |
+| `sfqid` réel non nul, fetch natif et fermeture du curseur par l’appelant | [test_statement_id_and_cursor_lifetime](tests/test_integration.py) |
+| `describe()` : noms et métadonnées, sans exécution (première valeur de séquence non consommée) | [test_describe_without_execution](tests/test_integration.py) |
+| Création/libération explicite des tables temporaires et valeurs liées | [test_temporary_table_lifecycle](tests/test_integration.py) ; création/suppression du schéma par la fixture `sandbox` |
+
+Ces scénarios ne prouvent pas toutes les conversions de types, l’invisibilité imposée
+par un autre rôle, ni la résolution d’un commit dont la réponse réseau est perdue.
+Le cas réseau reste testé uniquement sur faux curseur ; son issue réelle reste inconnue.
+La correspondance des codes de types n’est toujours pas comparée. Aucune de ces
+hypothèses n’est présentée comme une parité exécutée.
 
 ## Capacités — générées depuis la matrice du cœur
 
