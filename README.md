@@ -11,22 +11,34 @@ Le critère du Plan 46.6 exigeant un run d’intégration réel n’est pas sati
 pip install skifer-snowflake
 ```
 
-Dépendances déclarées : `skifer[dialects]>=4.2.0` et `snowflake-connector-python>=3.0`.
-Le cœur local porte encore la version 4.1.0 ; avant la release 4.2, le développement utilise :
+Dépendances déclarées : `skifer-core[dialects]>=4.2.0,<5` et
+`snowflake-connector-python>=3.0`. L'installation minimale apporte les trois distributions
+du cœur (`skifer-core`, `PyYAML`, `sqlglot`) plus le driver Snowflake. La couche sémantique
+est un extra explicite :
 
 ```bash
-/path/to/skifer/.venv/bin/python -m venv .venv
-.venv/bin/pip install -e '/path/to/skifer[dialects]' pytest ruff
-.venv/bin/pip install -e . --no-deps
+pip install 'skifer-snowflake[semantic]'
+```
+
+Sans cet extra, `semantic_engine(...)` indique cette commande d'installation. Tant que la
+version publiant les points 47.10 à 47.12 n'est pas sur PyPI, le développement utilise les
+deux sous-projets du checkout Skifer :
+
+```bash
+.venv/bin/pip install '/path/to/skifer/packaging/skifer-core[dialects]' \
+  /path/to/skifer/packaging/skifer pytest ruff
+.venv/bin/pip install --no-deps -e '.[semantic,dev]'
 .venv/bin/pytest -q
 .venv/bin/ruff check src/ tests/ scripts/
 ```
 
 Le driver Snowflake n’est pas installé dans ce venv de tests. Un test en processus isolé
 prouve que l’import du paquet et de `SnowflakeConnector` ne charge aucun module `snowflake`.
-Le floor 4.2 non satisfait et le driver absent sont des écarts attendus de `pip check`
-dans ce venv local. La CI suit le même contournement, avec le cœur depuis `main` ; elle exige donc que le
-Plan 46 y soit fusionné. TODO release 4.2 : revenir au floor PyPI déclaré.
+Le driver absent est donc un écart attendu de `pip check` dans ce venv local. La borne basse
+`4.2.0` reste un marqueur installable : les commentaires `TODO(plan47-47.15)` du manifeste
+et de la CI demandent au mainteneur de la remplacer par la version qu'il choisira pour publier
+47.10 à 47.12. La CI installe temporairement `skifer-core` et `skifer` depuis leurs sous-projets
+sur `main` ; elle suppose donc le lot B mergé.
 
 ## Deux règles
 
@@ -35,15 +47,15 @@ Plan 46 y soit fusionné. TODO release 4.2 : revenir au floor PyPI déclaré.
    la connexion. Utiliser les paramètres liés par défaut `pyformat` (`%s`), une connexion
    par thread, et `QUOTED_IDENTIFIERS_IGNORE_CASE=FALSE`.
 2. **Identifiants cités, casse exacte.** Les noms de tables, colonnes et alias générés sont
-   entre guillemets doubles, les guillemets internes doublés. Aucun repli de casse.
+   entre guillemets doubles. Aucun repli de casse.
    Une table créée sans guillemets dans Snowflake sous le nom `orders` s’appelle `ORDERS` :
    il faut écrire `ORDERS` dans le YAML. Cette règle vaut aussi pour les colonnes.
    Le rendu central du cœur applique la règle aux pipelines et aux requêtes sémantiques.
 
-Les noms fournis au connecteur sont des composants littéraux séparés par des points,
-sans guillemets SQL englobants : `odd"name` représente un nom contenant un guillemet.
-Les points à l’intérieur d’un composant ne sont pas pris en charge. `database` et `schema`
-sont obligatoires et chacun est un composant. `resolve_fqn("Orders")` donne
+Les noms fournis au connecteur sont des composants littéraux séparés par des points.
+Tout caractère de citation SQL (apostrophe, guillemet, backtick ou crochet) est refusé avant
+toute émission SQL. Les points à l’intérieur d’un composant ne sont pas pris en charge.
+`database` et `schema` sont obligatoires et chacun est un composant. `resolve_fqn("Orders")` donne
 `Db.Sales.Orders`, `Other.Orders` donne `Db.Other.Orders`, trois parties restent inchangées.
 Les recherches `INFORMATION_SCHEMA` utilisent des valeurs liées et des comparaisons exactes.
 `columns()` d’une relation absente lève `LookupError`.
@@ -73,17 +85,18 @@ with closing(snowflake.connector.connect(
     print(connector.report(parsed))  # Conditions de la matrice, pas une promesse de parité.
     print(connector.compile(parsed))
     result = connector.execute_schema(parsed)
-    with closing(result.dataframe) as cursor:
-        print(result.statement_id, cursor.fetchall())
+    print(result.statement_id, connector.fetch_rows(result.dataframe, 100))
     connector.publish_schema(parsed, "Summary", "overwrite")
 ```
 
 `execute_sql(sql)` exécute le SQL brut de l’appelant **tel quel** ; l’appelant y gère aussi
 la citation. `execute_sql_with_metadata()` retourne `ExecutionResult` avec le curseur natif,
 `statement_id=cursor.sfqid` (`None` si absent, aucun identifiant local fabriqué), `metadata={"dialect": "snowflake"}`.
-Aucune conversion en DataFrame : utiliser `fetchall()` ou `fetch_pandas_all()` avec les
-extras du driver nécessaires. L’appelant ferme les curseurs de résultat ; les curseurs
-internes au catalogue et à la publication sont fermés par le connecteur.
+Aucune conversion en DataFrame : `fetch_rows(cursor, limit)` utilise `fetchmany(limit)` et
+`cursor.description`, renvoie des dictionnaires puis ferme toujours le curseur consommé.
+Pour les autres APIs natives (`fetchall()` ou `fetch_pandas_all()` avec les extras du driver),
+l’appelant ferme le curseur. Les curseurs internes au catalogue et à la publication sont
+fermés par le connecteur.
 
 ## Publication et limites
 
@@ -117,8 +130,10 @@ internes au catalogue et à la publication sont fermés par le connecteur.
   Utiliser une connexion dédiée avec autocommit activé. Les contrôles de métadonnées
   n’isolent pas des changements concurrents de schéma.
 - Aucun sandbox, création implicite de schéma, règle Python, streaming, upsert ou cycle
-  gouverné `PublicationCoordinator`. Le connecteur délègue `capability`, `report`,
-  `compile`, `execute_schema`, `publish_schema` au cœur et n’élargit aucun contrat.
+  gouverné `PublicationCoordinator`. `report`, `compile`, `execute_schema` et `publish_schema`
+  délèguent à `skifer.core.pipeline`. Une publication directe refuse un `data_product`, un
+  sink autre que `delta` ou une matérialisation autre que `table` : ces chemins gouvernés
+  passent par `SkiferEngine`. `capability` reste l'accès direct à la matrice.
 
 Sources officielles consultées : [API Python — describe et paramètres liés](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api),
 [transactions et DDL](https://docs.snowflake.com/en/sql-reference/transactions),
@@ -141,7 +156,9 @@ with closing(result.dataframe) as cursor:
 
 `semantic_engine(models_dir, connector, *, catalog=None, environment="DEV", config=None,
 certification_store=None)` délègue à `SemanticEngine.from_backend(..., dialect="snowflake")`.
-Le connecteur est obligatoire. Un modèle `table: Sales.Orders` avec `catalog="Db"` vise
+Il importe `skifer.semantic` seulement à l'appel et requiert `pip install
+'skifer-snowflake[semantic]'`. Le connecteur est obligatoire. Un modèle
+`table: Sales.Orders` avec `catalog="Db"` vise
 `"Db"."Sales"."Orders"`. Avec `catalog=None`, fournir les trois parties dans le modèle,
 ou assumer explicitement la base courante de la connexion pour un nom à deux parties.
 Les valeurs par défaut du connecteur ne réécrivent pas le catalogue sémantique.
@@ -213,12 +230,17 @@ restante. Tous les objets de test sont dans ce schéma jetable, jamais dans le s
 fourni à la connexion. Les tables temporaires de parité portent aussi des noms UUID.
 Le nettoyage est tenté après un échec ; il nécessite toujours une connexion disponible.
 
-Les 20 cas compilables sont comparés à `rows_dataframe` de Spark : noms exacts,
+Les 20 cas compilables sont comparés à `rows_dataframe` de Spark avec
+`skifer.testing.normalize` : noms exacts,
 lignes comme multi-ensemble, dates ISO, nombres quantifiés à `1e-9`. Les deux côtés
 passent par la même normalisation et l’ordre déclaré par `columns` dans la référence
 (même si cet ordre n’est pas trié) ; zéro ligne attendue est un résultat valide.
 Les types Spark et Snowflake ne sont pas comparés. Une divergence échoue sans
 promotion automatique de la matrice. Un run réel demeure nécessaire pour le critère du plan.
+
+La même session collecte aussi la sous-classe Snowflake de `ConnectorConformance`, avec
+`append_checks_types=False` et `joins_caller_transaction=False`. Elle est sautée sans les
+identifiants d'intégration, comme tous les autres tests de ce module.
 
 Hypothèses **non vérifiées faute de compte**, avec le test qui permettrait de les
 évaluer lors d’un futur run. Chaque docstring nomme l’hypothèse correspondante :
@@ -285,6 +307,8 @@ hypothèses n’est présentée comme une parité exécutée.
 | `join:left_anti` | Refused | no SEMI/ANTI JOIN syntax on this target |
 | `join:left_semi` | Refused | no SEMI/ANTI JOIN syntax on this target |
 | `join:right` | Conditional | parity not executed against a Snowflake account |
+| `literal:decimal_text` | Conditional | compared to an integer column, Spark (ANSI) raises and the target rounds |
+| `literal:like_backslash` | Refused | '\' is a LIKE escape on Spark and a literal character on the target |
 | `op:abs` | Conditional | parity not executed against a Snowflake account |
 | `op:cast` | Conditional | type names are rendered by sqlglot; cast failure semantics are unverified until parity (Plan 46.6) |
 | `op:ceil` | Conditional | parity not executed against a Snowflake account |

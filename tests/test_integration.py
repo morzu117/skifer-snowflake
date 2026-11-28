@@ -17,9 +17,10 @@ import sqlglot
 import yaml
 from skifer.core.ir import parse_to_ir
 from skifer.core.schema_loader import parse_schema
+from skifer.testing import ConnectorConformance
+from skifer.testing.normalize import _rows
 
 from skifer_snowflake import SnowflakeConnector
-from tests._normalize import _rows
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures/snowflake_sql.json").read_text())
 REQUIRED = ("ACCOUNT", "USER", "WAREHOUSE", "DATABASE", "SCHEMA", "REFERENCE")
@@ -68,7 +69,9 @@ def sandbox():
     options["session_parameters"] = {"QUOTED_IDENTIFIERS_IGNORE_CASE": False}
     options["autocommit"] = True
     with closing(snowflake.connector.connect(**options)) as connection:
-        schema = f"skifer_integration_{uuid4().hex}"
+        # Uppercase names remain stable when the shared conformance suite emits
+        # its deliberately backend-neutral, unquoted probe SQL.
+        schema = f"SKIFER_INTEGRATION_{uuid4().hex.upper()}"
         connector = SnowflakeConnector(connection, database=options["database"], schema=schema)
         quoted_schema = f"{_quote(connector.database)}.{_quote(schema)}"
         created = False
@@ -271,3 +274,26 @@ def test_temporary_table_lifecycle(sandbox):
     finally:
         _execute(sandbox, f"DROP TABLE IF EXISTS {table}")
     assert not sandbox.table_exists(name)
+
+
+class TestSnowflakeConnectorConformance(ConnectorConformance):
+    append_checks_types = False
+    joins_caller_transaction = False
+
+    @pytest.fixture(autouse=True)
+    def _use_sandbox(self, sandbox):
+        self._sandbox = sandbox
+
+    def make_connector(self):
+        return SnowflakeConnector(
+            self._sandbox.connection,
+            database=self._sandbox.database,
+            schema=self._sandbox.schema,
+        )
+
+    def _relation_name(self, role):
+        return super()._relation_name(role).upper()
+
+    def _read_rows(self, connector, sql, limit=10):
+        rows = super()._read_rows(connector, sql, limit)
+        return [{key.lower(): value for key, value in row.items()} for row in rows]

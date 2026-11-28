@@ -3,18 +3,18 @@
 from contextlib import closing, suppress
 
 import sqlglot
+from skifer.core import pipeline
 from skifer.core.capability_matrix import capability
 from skifer.core.connector import ColumnInfo, ConnectorCapabilities, ExecutionResult, WriteMode
-from skifer.core.sql_compiler import capability_report, compile_select
 from sqlglot import exp
 from sqlglot.errors import ErrorLevel, SqlglotError
 
 
 def _parts(name):
-    # Names are literal components, not SQL. Dots separate the FQN components;
-    # quotes inside a component are escaped, not interpreted as delimiters.
     if not isinstance(name, str):
         raise TypeError("Expected a relation name")
+    if any(char in name for char in "`\"'[]"):
+        raise ValueError(f"Expected an unquoted relation name: {name!r}")
     parts = name.split(".")
     if not 1 <= len(parts) <= 3 or any(not p.strip() or "\x00" in p for p in parts):
         raise ValueError(f"Expected one to three non-empty name parts: {name!r}")
@@ -91,6 +91,29 @@ class SnowflakeConnector:
             statement_id=getattr(cursor, "sfqid", None),
             metadata={"dialect": "snowflake"},
         )
+
+    def fetch_rows(self, result, limit: int) -> list[dict]:
+        read_error = None
+        try:
+            if limit < 0:
+                raise ValueError("limit must be non-negative")
+            columns = [
+                column.name if hasattr(column, "name") else column[0]
+                for column in (result.description or ())
+            ]
+            return [
+                dict(zip(columns, row, strict=True))
+                for row in result.fetchmany(limit)
+            ]
+        except BaseException as exc:
+            read_error = exc
+            raise
+        finally:
+            try:
+                result.close()
+            except BaseException:
+                if read_error is None:
+                    raise
 
     def resolve_fqn(self, name: str) -> str:
         parts = _parts(name)
@@ -179,13 +202,13 @@ class SnowflakeConnector:
         return capability("snowflake", key)
 
     def report(self, parsed):
-        return capability_report(parsed, "snowflake")
+        return pipeline.report(parsed, self)
 
     def compile(self, parsed) -> str:
-        return compile_select(parsed, resolve_table=self.resolve_fqn, dialect="snowflake")
+        return pipeline.compile(parsed, self)
 
     def execute_schema(self, parsed) -> ExecutionResult:
-        return self.execute_sql_with_metadata(self.compile(parsed))
+        return pipeline.execute(parsed, self)
 
     def publish_schema(self, parsed, fqn, mode) -> None:
-        self.write_table(fqn, self.compile(parsed), mode)
+        pipeline.publish(parsed, self, fqn, mode)

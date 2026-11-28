@@ -74,5 +74,9 @@ class Cursor:
         rows, self.rows = self.rows, []
         return rows
 
+    def fetchmany(self, limit):
+        rows, self.rows = self.rows[:limit], self.rows[limit:]
+        return rows
+
     def close(self):
         self.closed = True

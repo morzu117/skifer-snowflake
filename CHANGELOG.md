@@ -5,7 +5,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Plan 47.15: adopt the shared pipeline orchestration and connector conformance suite;
+  Snowflake row fetching is bounded and closes its cursor, while platform `sfqid` values
+  remain the only statement identifiers.
+- The minimal connector now depends on `skifer-core[dialects]`; the governed semantic layer
+  moves to the `semantic` extra and is imported only when requested.
+
 ### Fixed
+- Plan 47.15: reject quoted relation-name payloads before any SQL emission and use the core
+  parity normalizer. Refresh the generated capability table without promoting any capability.
 - Plan 46.6 review: preserve caller SELECT identifier quotation; guard every publication
   against an open caller transaction before catalog preflight. Roll back on BEGIN,
   INSERT or COMMIT errors without masking the original exception; document uncertain

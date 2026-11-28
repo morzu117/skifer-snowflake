@@ -8,13 +8,17 @@ from skifer.core.connector import (
     CatalogContract,
     ColumnInfo,
     ExecutionContract,
+    ExecutionResult,
     PublicationContract,
+    RowsContract,
 )
 from skifer.core.ir import parse_to_ir
+from skifer.core.pipeline import PublicationRefused
 from skifer.core.schema_loader import parse_schema
 from skifer.core.sql_compiler import SqlCompilationError
 
 from skifer_snowflake import SnowflakeConnector
+from skifer_snowflake import connector as connector_module
 from skifer_snowflake.connector import _select
 from tests.fakes import Connection, Reply
 
@@ -58,7 +62,7 @@ def preflight_calls(select=SELECT):
 def test_contracts_metadata_and_native_cursor():
     connection = Connection(reply("SELECT 42", rows=[(42,)]))
     c = connector(connection)
-    for contract in (ExecutionContract, CatalogContract, PublicationContract):
+    for contract in (ExecutionContract, RowsContract, CatalogContract, PublicationContract):
         assert isinstance(c, contract)
     assert c.capabilities.dialect == "snowflake"
     assert c.capabilities.writes == {"overwrite", "append"}
@@ -80,10 +84,30 @@ def test_missing_sfqid_stays_none():
     connection.assert_done([execute("SELECT 1")])
 
 
+def test_fetch_rows_is_bounded_returns_dicts_and_closes_cursor():
+    connection = Connection(reply("SELECT rows", rows=[(1, "a"), (2, "b"), (3, "c")],
+                                  names=("id", "label")))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    assert c.fetch_rows(cursor, 2) == [{"id": 1, "label": "a"}, {"id": 2, "label": "b"}]
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
+def test_fetch_rows_refuses_negative_limit_before_reading_and_closes_cursor():
+    connection = Connection(reply("SELECT rows", rows=[(1,)], names=("id",)))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    with pytest.raises(ValueError, match="non-negative"):
+        c.fetch_rows(cursor, -1)
+    assert cursor.rows == [(1,)]
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
 @pytest.mark.parametrize("name,expected", [
     ("Orders", "Db.Sales.Orders"), ("Other.Orders", "Db.Other.Orders"),
     ("OtherDb.Other.Orders", "OtherDb.Other.Orders"),
-    ('odd"name', 'Db.Sales.odd"name'),
 ])
 def test_resolve(name, expected):
     connection = Connection()
@@ -91,7 +115,9 @@ def test_resolve(name, expected):
     connection.assert_done([])
 
 
-@pytest.mark.parametrize("name", ["", "a..b", "a.b.c.d", "a. ", "a\x00b", None])
+@pytest.mark.parametrize(
+    "name", ["", "a..b", "a.b.c.d", "a. ", "a\x00b", "`a`", '"a"', "'a'", "[a]", None]
+)
 def test_invalid_names(name):
     connection = Connection()
     c = connector(connection)
@@ -133,16 +159,20 @@ def test_catalog_exact_case_columns_and_missing():
     assert all(cursor.closed for cursor in connection.cursors)
 
 
-def test_quotes_are_escaped_and_values_bound():
-    sql = EXISTS.replace('"Db"', '"D""b"')
-    ddl = 'CREATE OR REPLACE TABLE "D""b"."S""s"."O""r" AS SELECT 1 AS "I""d"'
-    connection = Connection(reply(sql, rows=[('O"r',)]),
-                            reply(ACTIVE, rows=[(None,)]), reply(ddl))
-    c = SnowflakeConnector(connection, database='D"b', schema='S"s')
-    assert c.table_exists('O"r')
-    c.write_table('O"r', 'SELECT 1 AS "I""d"', "overwrite")
-    connection.assert_done([execute(sql, ('D"b', 'S"s', 'O"r')),
-                            execute(ACTIVE), execute(ddl)])
+def test_r2_quote_payload_is_refused_before_any_sql():
+    payload = "Orders`\"'; DROP TABLE Important"
+    connection = Connection()
+    c = connector(connection)
+    for operation in (
+        lambda: c.resolve_fqn(payload),
+        lambda: c.table_exists(payload),
+        lambda: c.columns(payload),
+        lambda: c.write_table(payload, "SELECT 1", "overwrite"),
+        lambda: c.create_or_replace_view(payload, "SELECT 1"),
+    ):
+        with pytest.raises(ValueError, match="unquoted relation name"):
+            operation()
+    connection.assert_done([])
 
 
 @pytest.mark.parametrize("kind", ["TABLE", "VIEW"])
@@ -284,6 +314,72 @@ def test_compile_execute_publish_and_report():
     connection.assert_done([execute(sql), execute(ACTIVE), execute(ddl)])
 
 
+def test_pipeline_methods_delegate_to_shared_orchestration(monkeypatch):
+    connection = Connection()
+    c = connector(connection)
+    parsed = object()
+    result = ExecutionResult(dataframe=object())
+    calls = []
+
+    monkeypatch.setattr(
+        connector_module.pipeline,
+        "report",
+        lambda value, backend: calls.append(("report", value, backend)) or {"shared": True},
+    )
+    monkeypatch.setattr(
+        connector_module.pipeline,
+        "compile",
+        lambda value, backend: calls.append(("compile", value, backend)) or "SELECT shared",
+    )
+    monkeypatch.setattr(
+        connector_module.pipeline,
+        "execute",
+        lambda value, backend: calls.append(("execute", value, backend)) or result,
+    )
+    monkeypatch.setattr(
+        connector_module.pipeline,
+        "publish",
+        lambda value, backend, fqn, mode: calls.append(
+            ("publish", value, backend, fqn, mode)
+        ),
+    )
+
+    assert c.report(parsed) == {"shared": True}
+    assert c.compile(parsed) == "SELECT shared"
+    assert c.execute_schema(parsed) is result
+    assert c.publish_schema(parsed, "result", "overwrite") is None
+    assert calls == [
+        ("report", parsed, c),
+        ("compile", parsed, c),
+        ("execute", parsed, c),
+        ("publish", parsed, c, "result", "overwrite"),
+    ]
+    connection.assert_done([])
+
+
+@pytest.mark.parametrize(
+    ("declaration", "message"),
+    [
+        (
+            "data_product: {id: finance.orders, version: 1.0.0, owner: finance}",
+            "SkiferEngine",
+        ),
+        ("sink: {type: postgres}", "sink type 'postgres'"),
+        ("materialization: materialized_view", "materialization type 'table'"),
+    ],
+)
+def test_publish_schema_enforces_shared_publication_scope(declaration, message):
+    parsed = parse_to_ir(parse_schema(f"""
+        tables: [{{name: Orders, alias: Ord}}]
+        select_final: [[id, id]]
+        {declaration}
+    """))
+    connection = Connection()
+    with pytest.raises(PublicationRefused, match=message):
+        connector(connection).publish_schema(parsed, "Result", "overwrite")
+    connection.assert_done([])
+
+
 @pytest.mark.parametrize("body,key", [
     ('tables: [{name: Orders, alias: Ord, filter: ["amount:sql:amount > 0"]}]', "filter:sql"),
     ('select_final: [[amount, out, ["expr:amount * 2"]]]', "op:expr"),
@@ -325,7 +421,6 @@ def test_select_keeps_compiled_golden_sql_byte_for_byte(case):
 
 @pytest.mark.parametrize("name,quoted", [
     ("My Table", '"Db"."Sales"."My Table"'),
-    ('odd"name', '"Db"."Sales"."odd""name"'),
     ("orders; DROP TABLE x", '"Db"."Sales"."orders; DROP TABLE x"'),
     ("orders -- x", '"Db"."Sales"."orders -- x"'),
 ])
