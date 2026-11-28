@@ -105,6 +105,69 @@ def test_fetch_rows_refuses_negative_limit_before_reading_and_closes_cursor():
     connection.assert_done([execute("SELECT rows")])
 
 
+def test_fetch_rows_without_result_set_skips_fetchmany_and_closes_cursor():
+    connection = Connection(reply("UPDATE rows"))
+    c = connector(connection)
+    cursor = c.execute_sql("UPDATE rows")
+    cursor.fetchmany_error = AssertionError("fetchmany must not be called")
+    assert c.fetch_rows(cursor, 10) == []
+    assert cursor.fetchmany_calls == []
+    assert cursor.closed
+    connection.assert_done([execute("UPDATE rows")])
+
+
+def test_fetch_rows_with_zero_limit_skips_fetchmany_and_closes_cursor():
+    connection = Connection(reply("SELECT rows", rows=[(1,)], names=("id",)))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    cursor.fetchmany_error = AssertionError("fetchmany must not be called")
+    assert c.fetch_rows(cursor, 0) == []
+    assert cursor.fetchmany_calls == []
+    assert cursor.rows == [(1,)]
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
+def test_fetch_rows_propagates_fetchmany_error_and_closes_cursor():
+    connection = Connection(reply("SELECT rows", names=("id",)))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    read_error = RuntimeError("read failed")
+    cursor.fetchmany_error = read_error
+    with pytest.raises(RuntimeError) as raised:
+        c.fetch_rows(cursor, 1)
+    assert raised.value is read_error
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
+def test_fetch_rows_propagates_close_error_without_read_error():
+    connection = Connection(reply("SELECT rows", names=("id",)))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    close_error = RuntimeError("close failed")
+    cursor.close_error = close_error
+    with pytest.raises(RuntimeError) as raised:
+        c.fetch_rows(cursor, 1)
+    assert raised.value is close_error
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
+def test_fetch_rows_preserves_read_error_when_close_also_fails():
+    connection = Connection(reply("SELECT rows", names=("id",)))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    read_error = RuntimeError("read failed")
+    cursor.fetchmany_error = read_error
+    cursor.close_error = RuntimeError("close failed")
+    with pytest.raises(RuntimeError) as raised:
+        c.fetch_rows(cursor, 1)
+    assert raised.value is read_error
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
 @pytest.mark.parametrize("name,expected", [
     ("Orders", "Db.Sales.Orders"), ("Other.Orders", "Db.Other.Orders"),
     ("OtherDb.Other.Orders", "OtherDb.Other.Orders"),

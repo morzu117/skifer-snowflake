@@ -69,9 +69,7 @@ def sandbox():
     options["session_parameters"] = {"QUOTED_IDENTIFIERS_IGNORE_CASE": False}
     options["autocommit"] = True
     with closing(snowflake.connector.connect(**options)) as connection:
-        # Uppercase names remain stable when the shared conformance suite emits
-        # its deliberately backend-neutral, unquoted probe SQL.
-        schema = f"SKIFER_INTEGRATION_{uuid4().hex.upper()}"
+        schema = f"skifer_integration_{uuid4().hex}"
         connector = SnowflakeConnector(connection, database=options["database"], schema=schema)
         quoted_schema = f"{_quote(connector.database)}.{_quote(schema)}"
         created = False
@@ -276,13 +274,47 @@ def test_temporary_table_lifecycle(sandbox):
     assert not sandbox.table_exists(name)
 
 
+@pytest.fixture(scope="module")
+def conformance_sandbox():
+    # The shared suite emits backend-neutral unquoted SQL, so its isolated schema is uppercase.
+    import snowflake.connector
+
+    options = {key.lower(): os.environ["SKIFER_SNOWFLAKE_" + key]
+               for key in REQUIRED if key != "REFERENCE"}
+    for variable, parameter in (
+        ("SKIFER_SNOWFLAKE_PASSWORD", "password"),
+        ("SKIFER_SNOWFLAKE_ROLE", "role"),
+        ("SNOWFLAKE_AUTHENTICATOR", "authenticator"),
+        ("SNOWFLAKE_PRIVATE_KEY_FILE", "private_key_file"),
+    ):
+        if os.environ.get(variable):
+            options[parameter] = os.environ[variable]
+    options["session_parameters"] = {"QUOTED_IDENTIFIERS_IGNORE_CASE": False}
+    options["autocommit"] = True
+    with closing(snowflake.connector.connect(**options)) as connection:
+        schema = f"SKIFER_INTEGRATION_{uuid4().hex.upper()}"
+        connector = SnowflakeConnector(connection, database=options["database"], schema=schema)
+        quoted_schema = f"{_quote(connector.database)}.{_quote(schema)}"
+        created = False
+        try:
+            _execute(connector, f"CREATE SCHEMA {quoted_schema}")
+            created = True
+            yield connector
+        finally:
+            if created:
+                try:
+                    _execute(connector, "ROLLBACK")
+                finally:
+                    _execute(connector, f"DROP SCHEMA {quoted_schema} CASCADE")
+
+
 class TestSnowflakeConnectorConformance(ConnectorConformance):
     append_checks_types = False
     joins_caller_transaction = False
 
     @pytest.fixture(autouse=True)
-    def _use_sandbox(self, sandbox):
-        self._sandbox = sandbox
+    def _use_sandbox(self, conformance_sandbox):
+        self._sandbox = conformance_sandbox
 
     def make_connector(self):
         return SnowflakeConnector(

@@ -97,9 +97,11 @@ class SnowflakeConnector:
         try:
             if limit < 0:
                 raise ValueError("limit must be non-negative")
+            if limit == 0 or result.description is None:
+                return []
             columns = [
                 column.name if hasattr(column, "name") else column[0]
-                for column in (result.description or ())
+                for column in result.description
             ]
             return [
                 dict(zip(columns, row, strict=True))

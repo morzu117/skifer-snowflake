@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - Plan 47.15: reject quoted relation-name payloads before any SQL emission and use the core
   parity normalizer. Refresh the generated capability table without promoting any capability.
+  Skip row reads without a result set and preserve the exact-case integration sandbox.
 - Plan 46.6 review: preserve caller SELECT identifier quotation; guard every publication
   against an open caller transaction before catalog preflight. Roll back on BEGIN,
   INSERT or COMMIT errors without masking the original exception; document uncertain

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 class Reply:
     pattern: str
     rows: list = field(default_factory=list)
-    names: tuple = ()
+    names: tuple | None = None
     sfqid: str | None = "query-123"
     error: Exception | None = None
     method: str = "execute"
@@ -45,6 +45,9 @@ class Cursor:
         self.sfqid = None
         self.description = None
         self.rows = []
+        self.fetchmany_calls = []
+        self.fetchmany_error = None
+        self.close_error = None
 
     def _call(self, method, sql, params):
         assert not self.closed
@@ -57,7 +60,11 @@ class Cursor:
             raise reply.error
         self.rows = list(reply.rows)
         self.sfqid = reply.sfqid
-        self.description = [SimpleNamespace(name=name, type_code=0) for name in reply.names]
+        self.description = (
+            None
+            if reply.names is None
+            else [SimpleNamespace(name=name, type_code=0) for name in reply.names]
+        )
 
     def execute(self, sql, params=None):
         self._call("execute", sql, params)
@@ -75,8 +82,13 @@ class Cursor:
         return rows
 
     def fetchmany(self, limit):
+        self.fetchmany_calls.append(limit)
+        if self.fetchmany_error:
+            raise self.fetchmany_error
         rows, self.rows = self.rows[:limit], self.rows[limit:]
         return rows
 
     def close(self):
         self.closed = True
+        if self.close_error:
+            raise self.close_error
