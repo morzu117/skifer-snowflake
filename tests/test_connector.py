@@ -94,6 +94,19 @@ def test_fetch_rows_is_bounded_returns_dicts_and_closes_cursor():
     connection.assert_done([execute("SELECT rows")])
 
 
+def test_fetch_rows_refuses_duplicate_column_names_before_reading_and_closes_cursor():
+    connection = Connection(reply("SELECT rows", rows=[(1, 2)], names=("id", "id")))
+    c = connector(connection)
+    cursor = c.execute_sql("SELECT rows")
+    cursor.fetchmany_error = AssertionError("fetchmany must not be called")
+    with pytest.raises(ValueError, match=r"Duplicate result columns: \['id'\]"):
+        c.fetch_rows(cursor, 1)
+    assert cursor.fetchmany_calls == []
+    assert cursor.rows == [(1, 2)]
+    assert cursor.closed
+    connection.assert_done([execute("SELECT rows")])
+
+
 def test_fetch_rows_refuses_negative_limit_before_reading_and_closes_cursor():
     connection = Connection(reply("SELECT rows", rows=[(1,)], names=("id",)))
     c = connector(connection)

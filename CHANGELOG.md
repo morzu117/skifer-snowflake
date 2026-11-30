@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
   moves to the `semantic` extra and is imported only when requested.
 
 ### Fixed
+- Refuse duplicate platform-returned column names in `fetch_rows` before reading rows,
+  preventing silent value loss while preserving cursor closure.
 - Plan 47.15: reject quoted relation-name payloads before any SQL emission and use the core
   parity normalizer. Refresh the generated capability table without promoting any capability.
   Skip row reads without a result set and preserve the exact-case integration sandbox.
